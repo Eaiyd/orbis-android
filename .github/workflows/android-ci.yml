@@ -19,6 +19,26 @@ jobs:
             cp -a orbis-android/. .
             rm -rf orbis-android
           echo "android.disallowKotlinSourceSets=false" >> gradle.properties
+          python3 - << 'PYEOF'
+          from pathlib import Path
+          def fix(p, old, new):
+              f = Path(p)
+              s = f.read_text(encoding="utf-8")
+              assert old in s or new in s, f"Pattern not found in {p}"
+              f.write_text(s.replace(old, new), encoding="utf-8")
+          fix("app/src/main/java/app/orbis/data/adapter/FormatDetector.kt",
+              'IllegalStateException("Could not detect API format.\n" + errors.joinToString("\n"))',
+              'IllegalStateException("Could not detect API format.\\n" + errors.joinToString("\\n"))')
+          fix("app/src/main/java/app/orbis/data/network/NetworkSupport.kt",
+              'Regex("Bearer\\s+[A-Za-z0-9\\-_.]+")',
+              'Regex("""Bearer\\s+[A-Za-z0-9\\-_.]+""")')
+          fix("app/src/main/java/app/orbis/data/network/SseParser.kt",
+              'buffer.append("\n")',
+              "buffer.append('\\n')")
+          fix("app/src/main/java/app/orbis/ui/OrbisRootScreen.kt",
+              'Icons.Rounded.EditSquare',
+              'Icons.Rounded.AddComment')
+          PYEOF
           fi
 
       - name: Verify project exists
