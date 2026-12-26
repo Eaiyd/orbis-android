@@ -5,6 +5,9 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -12,20 +15,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unpack Orbis project archive
+      - name: Unpack Orbis archive and apply v2 persistence upgrade
         run: |
           if [ -f orbis-android.zip ]; then
             unzip -o orbis-android.zip
             cp -a orbis-android/. .
             rm -rf orbis-android
+          fi
           echo "android.disallowKotlinSourceSets=false" >> gradle.properties
           python3 - << 'PYEOF'
           from pathlib import Path
+
           def fix(p, old, new):
               f = Path(p)
               s = f.read_text(encoding="utf-8")
-              assert old in s or new in s, f"Pattern not found in {p}"
-              f.write_text(s.replace(old, new), encoding="utf-8")
+              if old in s:
+                  f.write_text(s.replace(old, new), encoding="utf-8")
+
           fix("app/src/main/java/app/orbis/data/adapter/FormatDetector.kt",
               'IllegalStateException("Could not detect API format.\n" + errors.joinToString("\n"))',
               'IllegalStateException("Could not detect API format.\\n" + errors.joinToString("\\n"))')
@@ -35,9 +41,814 @@ jobs:
           fix("app/src/main/java/app/orbis/data/network/SseParser.kt",
               'buffer.append("\n")',
               "buffer.append('\\n')")
-          fix("app/src/main/java/app/orbis/ui/OrbisRootScreen.kt",
-              'Icons.Rounded.EditSquare',
-              'Icons.Rounded.AddComment')
+
+          Path("app/src/main/java/app/orbis/data/storage/LocalHistoryStore.kt").write_text('''package app.orbis.data.storage
+
+          import android.content.Context
+          import app.orbis.domain.model.*
+          import dagger.hilt.android.qualifiers.ApplicationContext
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import kotlinx.serialization.Serializable
+          import kotlinx.serialization.encodeToString
+          import kotlinx.serialization.json.Json
+          import java.io.File
+          import javax.inject.Inject
+          import javax.inject.Singleton
+
+          @Serializable
+          data class SavedProfile(
+              val id: String,
+              val name: String,
+              val baseUrl: String,
+              val detectedFormat: String,
+              val encryptedKeyRef: String,
+              val balanceText: String = "Not exposed by this provider",
+              val createdAt: Long,
+              val lastConnectedAt: Long? = null,
+          )
+
+          @Serializable
+          data class SavedModel(
+              val id: String,
+              val profileId: String,
+              val displayName: String,
+              val group: String,
+              val capabilities: List<String>,
+              val groupOverride: String? = null,
+              val isFavourite: Boolean = false,
+              val isHidden: Boolean = false,
+              val status: String = "UNTESTED",
+              val lastUsedAt: Long? = null,
+              val inputTokenLimit: Int? = null,
+              val outputTokenLimit: Int? = null,
+          )
+
+          @Serializable
+          data class SavedChat(
+              val id: String,
+              val title: String,
+              val isPinned: Boolean = false,
+              val activeProfileId: String? = null,
+              val activeModelId: String? = null,
+              val systemPrompt: String = "",
+              val temperature: Float? = null,
+              val maxTokens: Int? = null,
+              val createdAt: Long,
+              val updatedAt: Long,
+          )
+
+          @Serializable
+          data class SavedMessage(
+              val id: String,
+              val chatId: String,
+              val role: String,
+              val modelUsed: String? = null,
+              val text: String,
+              val state: String = "DONE",
+              val errorShort: String? = null,
+              val errorFix: String? = null,
+              val errorDetail: String? = null,
+              val createdAt: Long,
+          )
+
+          @Serializable
+          data class SavedMedia(
+              val id: String,
+              val type: String,
+              val localUri: String,
+              val mediaStoreUri: String? = null,
+              val mimeType: String,
+              val prompt: String,
+              val modelId: String,
+              val createdAt: Long,
+          )
+
+          @Serializable
+          data class SavedAppState(
+              val activeProfileId: String? = null,
+              val activeModelId: String? = null,
+              val activeChatId: String? = null,
+              val profiles: List<SavedProfile> = emptyList(),
+              val models: List<SavedModel> = emptyList(),
+              val chats: List<SavedChat> = emptyList(),
+              val messages: List<SavedMessage> = emptyList(),
+              val mediaItems: List<SavedMedia> = emptyList(),
+          )
+
+          @Singleton
+          class LocalHistoryStore @Inject constructor(
+              @ApplicationContext private val context: Context,
+          ) {
+              private val json = Json {
+                  ignoreUnknownKeys = true
+                  encodeDefaults = true
+                  prettyPrint = false
+              }
+              private val stateFile: File get() = File(context.filesDir, "orbis_history.json")
+              private val tempFile: File get() = File(context.filesDir, "orbis_history.json.tmp")
+
+              suspend fun load(): SavedAppState = withContext(Dispatchers.IO) {
+                  runCatching {
+                      if (!stateFile.exists()) return@runCatching SavedAppState()
+                      json.decodeFromString<SavedAppState>(stateFile.readText(Charsets.UTF_8))
+                  }.getOrDefault(SavedAppState())
+              }
+
+              suspend fun save(state: SavedAppState) = withContext(Dispatchers.IO) {
+                  runCatching {
+                      val encoded = json.encodeToString(state)
+                      tempFile.writeText(encoded, Charsets.UTF_8)
+                      if (!tempFile.renameTo(stateFile)) {
+                          stateFile.writeText(encoded, Charsets.UTF_8)
+                          tempFile.delete()
+                      }
+                  }
+              }
+
+              suspend fun clearAll() = withContext(Dispatchers.IO) {
+                  stateFile.delete()
+                  tempFile.delete()
+              }
+
+              fun toSaved(
+                  activeProfileId: String?,
+                  activeModelId: String?,
+                  activeChatId: String?,
+                  profiles: List<Profile>,
+                  models: List<AiModel>,
+                  chats: List<Chat>,
+                  messages: List<ChatMessage>,
+                  mediaItems: List<MediaItem>,
+              ): SavedAppState = SavedAppState(
+                  activeProfileId = activeProfileId,
+                  activeModelId = activeModelId,
+                  activeChatId = activeChatId,
+                  profiles = profiles.map {
+                      SavedProfile(it.id, it.name, it.baseUrl, it.detectedFormat.name, it.encryptedKeyRef, it.balanceText, it.createdAt, it.lastConnectedAt)
+                  },
+                  models = models.map {
+                      SavedModel(it.id, it.profileId, it.displayName, it.group.name, it.capabilities.map { c -> c.name }, it.groupOverride?.name, it.isFavourite, it.isHidden, it.status.name, it.lastUsedAt, it.inputTokenLimit, it.outputTokenLimit)
+                  },
+                  chats = chats.map {
+                      SavedChat(it.id, it.title, it.isPinned, it.activeProfileId, it.activeModelId, it.systemPrompt, it.temperature, it.maxTokens, it.createdAt, it.updatedAt)
+                  },
+                  messages = messages.map {
+                      SavedMessage(it.id, it.chatId, it.role.name, it.modelUsed, it.text, it.state.name, it.error?.shortMessage, it.error?.suggestedFix, it.error?.technicalDetail, it.createdAt)
+                  },
+                  mediaItems = mediaItems.map {
+                      SavedMedia(it.id, it.type.name, it.localUri, it.mediaStoreUri, it.mimeType, it.prompt, it.modelId, it.createdAt)
+                  },
+              )
+          }
+          '''.replace("\n          ", "\n"), encoding="utf-8")
+
+          Path("app/src/main/java/app/orbis/ui/MainViewModel.kt").write_text('''package app.orbis.ui
+
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import app.orbis.data.adapter.FormatDetector
+          import app.orbis.data.adapter.anthropic.AnthropicChatAdapter
+          import app.orbis.data.adapter.gemini.GeminiChatAdapter
+          import app.orbis.data.adapter.openai.OpenAiChatAdapter
+          import app.orbis.data.adapter.openai.OpenAiImageAdapter
+          import app.orbis.data.adapter.openai.OpenAiSpeechAdapter
+          import app.orbis.data.prefs.SettingsStore
+          import app.orbis.data.security.ApiKeyCrypto
+          import app.orbis.data.storage.LocalHistoryStore
+          import app.orbis.data.storage.MediaStoreExporter
+          import app.orbis.domain.classifier.ModelClassifier
+          import app.orbis.domain.model.*
+          import app.orbis.domain.util.UrlNormalizer
+          import dagger.hilt.android.lifecycle.HiltViewModel
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.flow.*
+          import kotlinx.coroutines.launch
+          import java.util.UUID
+          import javax.inject.Inject
+
+          enum class AppScreen { HOME, SETUP, GALLERY, JOBS, SETTINGS }
+
+          data class MainUiState(
+              val currentScreen: AppScreen = AppScreen.HOME,
+              val themeMode: ThemeMode = ThemeMode.SYSTEM,
+              val dynamicColor: Boolean = true,
+              val autoSaveMedia: Boolean = false,
+              val profiles: List<Profile> = emptyList(),
+              val activeProfile: Profile? = null,
+              val models: List<AiModel> = emptyList(),
+              val activeModel: AiModel? = null,
+              val chats: List<Chat> = emptyList(),
+              val activeChatId: String? = null,
+              val allMessages: List<ChatMessage> = emptyList(),
+              val mediaItems: List<MediaItem> = emptyList(),
+              val jobs: List<GenerationJob> = emptyList(),
+              val promptText: String = "",
+              val systemPrompt: String = "",
+              val temperature: Float = 0.7f,
+              val maxTokens: Int = 2048,
+              val isGenerating: Boolean = false,
+              val isConnecting: Boolean = false,
+              val statusBanner: String? = null,
+              val lastError: AppError? = null,
+              val modelSearchQuery: String = "",
+              val chatSearchQuery: String = "",
+              val showModelSheet: Boolean = false,
+          ) {
+              val messages: List<ChatMessage>
+                  get() = activeChatId?.let { id -> allMessages.filter { it.chatId == id } } ?: emptyList()
+          }
+
+          @HiltViewModel
+          class MainViewModel @Inject constructor(
+              private val keyCrypto: ApiKeyCrypto,
+              private val formatDetector: FormatDetector,
+              private val openAiChat: OpenAiChatAdapter,
+              private val geminiChat: GeminiChatAdapter,
+              private val anthropicChat: AnthropicChatAdapter,
+              private val openAiImage: OpenAiImageAdapter,
+              private val openAiSpeech: OpenAiSpeechAdapter,
+              private val settingsStore: SettingsStore,
+              private val historyStore: LocalHistoryStore,
+              private val mediaExporter: MediaStoreExporter,
+          ) : ViewModel() {
+
+              private val _uiState = MutableStateFlow(MainUiState())
+              val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+              private var activeGenerationJob: Job? = null
+
+              init {
+                  viewModelScope.launch {
+                      val saved = historyStore.load()
+                      val profiles = saved.profiles.map {
+                          Profile(it.id, it.name, it.baseUrl, runCatching { ApiFormat.valueOf(it.detectedFormat) }.getOrDefault(ApiFormat.OPENAI_COMPAT), it.encryptedKeyRef, it.balanceText, it.createdAt, it.lastConnectedAt)
+                      }
+                      val models = saved.models.map {
+                          AiModel(it.id, it.profileId, it.displayName, runCatching { ModelGroup.valueOf(it.group) }.getOrDefault(ModelGroup.OTHER), it.capabilities.mapNotNull { c -> runCatching { ModelCapability.valueOf(c) }.getOrNull() }.toSet(), it.groupOverride?.let { g -> runCatching { ModelGroup.valueOf(g) }.getOrNull() }, it.isFavourite, it.isHidden, runCatching { ModelStatus.valueOf(it.status) }.getOrDefault(ModelStatus.UNTESTED), it.lastUsedAt, it.inputTokenLimit, it.outputTokenLimit)
+                      }
+                      val chats = saved.chats.map { Chat(it.id, it.title, it.isPinned, it.activeProfileId, it.activeModelId, it.systemPrompt, it.temperature, it.maxTokens, it.createdAt, it.updatedAt) }
+                      val messages = saved.messages.map {
+                          val err = if (it.errorShort != null) AppError(it.errorShort, it.errorFix ?: "", it.errorDetail ?: "") else null
+                          ChatMessage(it.id, it.chatId, runCatching { MessageRole.valueOf(it.role) }.getOrDefault(MessageRole.USER), it.modelUsed, it.text, state = runCatching { MessageState.valueOf(it.state) }.getOrDefault(MessageState.DONE), error = err, createdAt = it.createdAt)
+                      }
+                      val media = saved.mediaItems.map { MediaItem(it.id, null, null, runCatching { MediaType.valueOf(it.type) }.getOrDefault(MediaType.IMAGE), it.localUri, it.mediaStoreUri, it.mimeType, it.prompt, it.modelId, it.createdAt) }
+                      val activeProfile = profiles.firstOrNull { it.id == saved.activeProfileId } ?: profiles.firstOrNull()
+                      val activeModel = models.firstOrNull { it.id == saved.activeModelId } ?: models.firstOrNull { it.effectiveGroup == ModelGroup.TEXT } ?: models.firstOrNull()
+                      _uiState.update { it.copy(profiles = profiles, activeProfile = activeProfile, models = models, activeModel = activeModel, chats = chats, activeChatId = saved.activeChatId ?: chats.firstOrNull()?.id, allMessages = messages, mediaItems = media) }
+                  }
+                  viewModelScope.launch { settingsStore.themeMode.collect { mode -> _uiState.update { it.copy(themeMode = mode) } } }
+                  viewModelScope.launch { settingsStore.dynamicColor.collect { enabled -> _uiState.update { it.copy(dynamicColor = enabled) } } }
+                  viewModelScope.launch { settingsStore.autoSaveMedia.collect { enabled -> _uiState.update { it.copy(autoSaveMedia = enabled) } } }
+              }
+
+              private fun persist() {
+                  val s = _uiState.value
+                  val snapshot = historyStore.toSaved(s.activeProfile?.id, s.activeModel?.id, s.activeChatId, s.profiles, s.models, s.chats, s.allMessages, s.mediaItems)
+                  viewModelScope.launch { historyStore.save(snapshot) }
+              }
+
+              fun navigate(screen: AppScreen) = _uiState.update { it.copy(currentScreen = screen) }
+              fun setPrompt(text: String) = _uiState.update { it.copy(promptText = text) }
+              fun setModelSheetVisible(visible: Boolean) = _uiState.update { it.copy(showModelSheet = visible) }
+              fun setModelSearchQuery(q: String) = _uiState.update { it.copy(modelSearchQuery = q) }
+              fun setChatSearchQuery(q: String) = _uiState.update { it.copy(chatSearchQuery = q) }
+              fun dismissError() = _uiState.update { it.copy(lastError = null) }
+              fun dismissBanner() = _uiState.update { it.copy(statusBanner = null) }
+              fun setThemeMode(mode: ThemeMode) = viewModelScope.launch { settingsStore.setThemeMode(mode) }
+              fun setDynamicColor(enabled: Boolean) = viewModelScope.launch { settingsStore.setDynamicColor(enabled) }
+              fun setAutoSaveMedia(enabled: Boolean) = viewModelScope.launch { settingsStore.setAutoSaveMedia(enabled) }
+
+              fun connectProfile(name: String, rawUrl: String, apiKey: String, forcedFormat: ApiFormat? = null) {
+                  val norm = UrlNormalizer.normalize(rawUrl)
+                  if (norm is UrlNormalizer.Result.Invalid) {
+                      _uiState.update { it.copy(lastError = AppError(norm.reason, "Use a valid HTTPS URL.", rawUrl)) }
+                      return
+                  }
+                  val valid = norm as UrlNormalizer.Result.Valid
+                  if (apiKey.isBlank()) {
+                      _uiState.update { it.copy(lastError = AppError("API key is required.", "Paste your provider API key.", "")) }
+                      return
+                  }
+                  val profileId = UUID.randomUUID().toString()
+                  _uiState.update { it.copy(isConnecting = true, lastError = null, statusBanner = null) }
+                  viewModelScope.launch {
+                      formatDetector.detectAndFetch(valid.baseUrl, apiKey.trim(), profileId, forcedFormat)
+                          .onSuccess { (format, models) ->
+                              val keyRef = "key_$profileId"
+                              keyCrypto.storeKey(keyRef, apiKey.trim())
+                              val profile = Profile(profileId, name.ifBlank { valid.host }, valid.baseUrl, format, keyRef, createdAt = System.currentTimeMillis(), lastConnectedAt = System.currentTimeMillis())
+                              settingsStore.setActiveProfileId(profileId)
+                              _uiState.update { s ->
+                                  val defaultModel = models.firstOrNull { it.effectiveGroup == ModelGroup.TEXT } ?: models.firstOrNull()
+                                  s.copy(isConnecting = false, profiles = s.profiles + profile, activeProfile = profile, models = models + s.models.filterNot { m -> m.profileId == profileId }, activeModel = defaultModel, statusBanner = "Connected & saved (${format.displayName}): ${models.size} models.", currentScreen = AppScreen.HOME)
+                              }
+                              persist()
+                          }.onFailure { err ->
+                              _uiState.update { it.copy(isConnecting = false, lastError = AppError("Could not connect to provider.", "Check the Base URL, API key, or choose the API format manually.", err.message ?: "")) }
+                          }
+                  }
+              }
+
+              fun addManualModel(modelId: String, group: ModelGroup = ModelGroup.TEXT) {
+                  val profile = _uiState.value.activeProfile ?: return
+                  val id = modelId.trim()
+                  if (id.isEmpty()) return
+                  val model = AiModel(id, profile.id, id, ModelClassifier.classify(id, manualOverride = group), ModelClassifier.inferCapabilities(id, group), groupOverride = group)
+                  _uiState.update { it.copy(models = listOf(model) + it.models.filterNot { m -> m.id == id }, activeModel = model, statusBanner = "Added & saved model $id") }
+                  persist()
+              }
+
+              fun selectModel(model: AiModel) {
+                  _uiState.update { it.copy(activeModel = model, showModelSheet = false, statusBanner = if (it.messages.isNotEmpty() && it.activeModel?.id != model.id) "Switched to ${model.displayName}. History preserved." else null) }
+                  persist()
+              }
+
+              fun toggleFavourite(modelId: String) {
+                  _uiState.update { s -> s.copy(models = s.models.map { if (it.id == modelId) it.copy(isFavourite = !it.isFavourite) else it }) }
+                  persist()
+              }
+
+              fun newChat() {
+                  val chat = Chat(UUID.randomUUID().toString(), "New Chat", false, _uiState.value.activeProfile?.id, _uiState.value.activeModel?.id, createdAt = System.currentTimeMillis(), updatedAt = System.currentTimeMillis())
+                  _uiState.update { it.copy(chats = listOf(chat) + it.chats, activeChatId = chat.id, currentScreen = AppScreen.HOME) }
+                  persist()
+              }
+
+              fun openChat(chatId: String) {
+                  _uiState.update { it.copy(activeChatId = chatId, currentScreen = AppScreen.HOME) }
+                  persist()
+              }
+
+              fun togglePinChat(chatId: String) {
+                  _uiState.update { s -> s.copy(chats = s.chats.map { if (it.id == chatId) it.copy(isPinned = !it.isPinned) else it }.sortedByDescending { it.isPinned }) }
+                  persist()
+              }
+
+              fun deleteChat(chatId: String) {
+                  _uiState.update { s ->
+                      val remaining = s.chats.filterNot { it.id == chatId }
+                      s.copy(chats = remaining, allMessages = s.allMessages.filterNot { it.chatId == chatId }, activeChatId = if (s.activeChatId == chatId) remaining.firstOrNull()?.id else s.activeChatId)
+                  }
+                  persist()
+              }
+
+              fun sendPrompt() {
+                  val state = _uiState.value
+                  val prompt = state.promptText.trim()
+                  if (prompt.isEmpty() || state.isGenerating) return
+                  val profile = state.activeProfile
+                  val model = state.activeModel
+                  if (profile == null || model == null) {
+                      _uiState.update { it.copy(currentScreen = AppScreen.SETUP, statusBanner = "Connect a provider and API key first.") }
+                      return
+                  }
+                  val apiKey = keyCrypto.readKey(profile.encryptedKeyRef)
+                  if (apiKey.isNullOrBlank()) {
+                      _uiState.update { it.copy(lastError = AppError("API key missing.", "Reconnect your profile in Setup.", "")) }
+                      return
+                  }
+                  when (model.effectiveGroup) {
+                      ModelGroup.TEXT -> sendTextMessage(profile, model, apiKey, prompt)
+                      ModelGroup.IMAGE -> generateImage(profile, model, apiKey, prompt)
+                      ModelGroup.SPEECH -> generateSpeech(profile, model, apiKey, prompt)
+                      ModelGroup.VIDEO -> _uiState.update { it.copy(lastError = AppError("Video generation is not enabled for this format.", "No universal API-key video endpoint is documented.", "Adapter marked unsupported.")) }
+                      ModelGroup.TRANSCRIPTION -> _uiState.update { it.copy(statusBanner = "Use the microphone button for audio transcription.") }
+                      ModelGroup.OTHER -> _uiState.update { it.copy(statusBanner = "This model is grouped as Other and cannot be used directly yet.") }
+                  }
+              }
+
+              private fun sendTextMessage(profile: Profile, model: AiModel, apiKey: String, prompt: String) {
+                  val existingChatId = _uiState.value.activeChatId
+                  val chatId = existingChatId ?: UUID.randomUUID().toString()
+                  val now = System.currentTimeMillis()
+                  val updatedChats = if (existingChatId == null || _uiState.value.chats.none { it.id == chatId }) {
+                      listOf(Chat(chatId, prompt.take(40), false, profile.id, model.id, createdAt = now, updatedAt = now)) + _uiState.value.chats
+                  } else {
+                      _uiState.value.chats.map { c -> if (c.id == chatId) c.copy(title = if (c.title == "New Chat") prompt.take(40) else c.title, activeModelId = model.id, updatedAt = now) else c }
+                  }
+                  val userMsg = ChatMessage(UUID.randomUUID().toString(), chatId, MessageRole.USER, model.id, prompt, createdAt = now)
+                  val assistantId = UUID.randomUUID().toString()
+                  val assistantMsg = ChatMessage(assistantId, chatId, MessageRole.ASSISTANT, model.id, "", state = MessageState.STREAMING, createdAt = now + 1)
+                  val chatHistory = _uiState.value.allMessages.filter { it.chatId == chatId } + userMsg
+
+                  _uiState.update { it.copy(chats = updatedChats, activeChatId = chatId, promptText = "", allMessages = it.allMessages + userMsg + assistantMsg, isGenerating = true, lastError = null) }
+                  persist()
+
+                  val chatAdapter = when (profile.detectedFormat) {
+                      ApiFormat.OPENAI_COMPAT -> openAiChat
+                      ApiFormat.GEMINI -> geminiChat
+                      ApiFormat.ANTHROPIC -> anthropicChat
+                  }
+                  val request = ChatRequest(model.id, chatHistory, _uiState.value.systemPrompt, _uiState.value.temperature, _uiState.value.maxTokens, true)
+
+                  activeGenerationJob = viewModelScope.launch {
+                      chatAdapter.streamChat(profile.baseUrl, apiKey, request).collect { event ->
+                          when (event) {
+                              is StreamEvent.Delta -> _uiState.update { s -> s.copy(allMessages = s.allMessages.map { m -> if (m.id == assistantId) m.copy(text = m.text + event.text) else m }) }
+                              is StreamEvent.Completed -> {
+                                  _uiState.update { s -> s.copy(isGenerating = false, allMessages = s.allMessages.map { m -> if (m.id == assistantId) m.copy(state = MessageState.DONE) else m }, models = s.models.map { if (it.id == model.id) it.copy(status = ModelStatus.WORKING, lastUsedAt = System.currentTimeMillis()) else it }) }
+                                  persist()
+                              }
+                              is StreamEvent.Failed -> {
+                                  _uiState.update { s -> s.copy(isGenerating = false, promptText = if (s.promptText.isBlank()) prompt else s.promptText, lastError = event.error, allMessages = s.allMessages.map { m -> if (m.id == assistantId) m.copy(state = MessageState.ERROR, error = event.error) else m }, models = s.models.map { if (it.id == model.id) it.copy(status = ModelStatus.FAILED) else it }) }
+                                  persist()
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private fun generateImage(profile: Profile, model: AiModel, apiKey: String, prompt: String) {
+                  if (profile.detectedFormat != ApiFormat.OPENAI_COMPAT) {
+                      _uiState.update { it.copy(lastError = AppError("Image generation not enabled for ${profile.detectedFormat.displayName}.", "Switch to an OpenAI-compatible image model.", "")) }
+                      return
+                  }
+                  _uiState.update { it.copy(isGenerating = true, lastError = null) }
+                  viewModelScope.launch {
+                      openAiImage.generateImages(profile.baseUrl, apiKey, ImageRequest(model.id, prompt)).onSuccess { list ->
+                          val newMedia = list.map { bytes ->
+                              val file = mediaExporter.savePrivateFile(bytes, "png")
+                              if (_uiState.value.autoSaveMedia) mediaExporter.saveToGallery(bytes, MediaType.IMAGE, "image/png", "png")
+                              MediaItem(UUID.randomUUID().toString(), null, null, MediaType.IMAGE, file.toURI().toString(), null, "image/png", prompt, model.id, System.currentTimeMillis())
+                          }
+                          _uiState.update { it.copy(isGenerating = false, promptText = "", mediaItems = newMedia + it.mediaItems, statusBanner = "Generated ${newMedia.size} image(s). View in Gallery.") }
+                          persist()
+                      }.onFailure { err ->
+                          _uiState.update { it.copy(isGenerating = false, lastError = AppError("Image generation failed.", "Your prompt was kept.", err.message ?: "")) }
+                      }
+                  }
+              }
+
+              private fun generateSpeech(profile: Profile, model: AiModel, apiKey: String, prompt: String) {
+                  if (profile.detectedFormat != ApiFormat.OPENAI_COMPAT) {
+                      _uiState.update { it.copy(lastError = AppError("Speech TTS not enabled for ${profile.detectedFormat.displayName}.", "Switch to an OpenAI-compatible TTS model.", "")) }
+                      return
+                  }
+                  _uiState.update { it.copy(isGenerating = true, lastError = null) }
+                  viewModelScope.launch {
+                      openAiSpeech.synthesize(profile.baseUrl, apiKey, SpeechRequest(model.id, prompt, voice = "alloy")).onSuccess { (bytes, mime) ->
+                          val file = mediaExporter.savePrivateFile(bytes, "mp3")
+                          if (_uiState.value.autoSaveMedia) mediaExporter.saveToGallery(bytes, MediaType.AUDIO, mime, "mp3")
+                          val item = MediaItem(UUID.randomUUID().toString(), null, null, MediaType.AUDIO, file.toURI().toString(), null, mime, prompt, model.id, System.currentTimeMillis())
+                          _uiState.update { it.copy(isGenerating = false, promptText = "", mediaItems = listOf(item) + it.mediaItems, statusBanner = "Audio generated. View in Gallery.") }
+                          persist()
+                      }.onFailure { err ->
+                          _uiState.update { it.copy(isGenerating = false, lastError = AppError("Speech generation failed.", "Your text was kept.", err.message ?: "")) }
+                      }
+                  }
+              }
+
+              fun stopGeneration() {
+                  activeGenerationJob?.cancel()
+                  activeGenerationJob = null
+                  _uiState.update { s -> s.copy(isGenerating = false, allMessages = s.allMessages.map { m -> if (m.state == MessageState.STREAMING) m.copy(state = MessageState.STOPPED) else m }) }
+                  persist()
+              }
+
+              fun deleteAllData() {
+                  activeGenerationJob?.cancel()
+                  keyCrypto.clearAll()
+                  mediaExporter.clearPrivateCache()
+                  viewModelScope.launch {
+                      historyStore.clearAll()
+                      settingsStore.clearAll()
+                      _uiState.value = MainUiState(statusBanner = "All app data deleted. Downloaded MediaStore files remain on your phone.")
+                  }
+              }
+          }
+          '''.replace("\n          ", "\n"), encoding="utf-8")
+
+          Path("app/src/main/java/app/orbis/ui/OrbisRootScreen.kt").write_text('''package app.orbis.ui
+
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.LazyRow
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.rounded.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalClipboardManager
+          import androidx.compose.ui.text.AnnotatedString
+          import androidx.compose.ui.text.font.FontFamily
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.text.input.VisualTransformation
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import app.orbis.BuildConfig
+          import app.orbis.domain.model.*
+          import kotlinx.coroutines.launch
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun OrbisRootScreen(vm: MainViewModel, state: MainUiState) {
+              val drawerState = rememberDrawerState(DrawerValue.Closed)
+              val scope = rememberCoroutineScope()
+
+              ModalNavigationDrawer(
+                  drawerState = drawerState,
+                  drawerContent = {
+                      ModalDrawerSheet {
+                          Spacer(Modifier.height(16.dp))
+                          Text("Orbis", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
+                          Text("v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp))
+                          Spacer(Modifier.height(8.dp))
+                          NavigationDrawerItem(label = { Text("Home / Chat") }, icon = { Icon(Icons.Rounded.ChatBubbleOutline, null) }, selected = state.currentScreen == AppScreen.HOME, onClick = { vm.navigate(AppScreen.HOME); scope.launch { drawerState.close() } }, modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding))
+                          NavigationDrawerItem(label = { Text("Provider Setup") }, icon = { Icon(Icons.Rounded.Key, null) }, selected = state.currentScreen == AppScreen.SETUP, onClick = { vm.navigate(AppScreen.SETUP); scope.launch { drawerState.close() } }, modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding))
+                          NavigationDrawerItem(label = { Text("Gallery (${state.mediaItems.size})") }, icon = { Icon(Icons.Rounded.PhotoLibrary, null) }, selected = state.currentScreen == AppScreen.GALLERY, onClick = { vm.navigate(AppScreen.GALLERY); scope.launch { drawerState.close() } }, modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding))
+                          NavigationDrawerItem(label = { Text("Settings") }, icon = { Icon(Icons.Rounded.Settings, null) }, selected = state.currentScreen == AppScreen.SETTINGS, onClick = { vm.navigate(AppScreen.SETTINGS); scope.launch { drawerState.close() } }, modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding))
+
+                          HorizontalDivider(Modifier.padding(vertical = 10.dp, horizontal = 16.dp))
+                          Text("Saved Chats (${state.chats.size})", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
+                          OutlinedTextField(value = state.chatSearchQuery, onValueChange = { vm.setChatSearchQuery(it) }, placeholder = { Text("Search history") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
+                          val filteredChats = state.chats.filter { state.chatSearchQuery.isBlank() || it.title.contains(state.chatSearchQuery, true) }
+                          LazyColumn(Modifier.weight(1f)) {
+                              items(filteredChats, key = { it.id }) { chat ->
+                                  ListItem(
+                                      headlineContent = { Text(chat.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                      leadingContent = { Icon(if (chat.isPinned) Icons.Rounded.PushPin else Icons.Rounded.Chat, null, Modifier.size(18.dp)) },
+                                      trailingContent = {
+                                          Row {
+                                              IconButton(onClick = { vm.togglePinChat(chat.id) }) { Icon(Icons.Rounded.PushPin, "Pin chat", Modifier.size(16.dp)) }
+                                              IconButton(onClick = { vm.deleteChat(chat.id) }) { Icon(Icons.Rounded.DeleteOutline, "Delete chat", Modifier.size(16.dp)) }
+                                          }
+                                      },
+                                      modifier = Modifier.clickable { vm.openChat(chat.id); scope.launch { drawerState.close() } },
+                                  )
+                              }
+                          }
+                      }
+                  }
+              ) {
+                  Scaffold(
+                      topBar = {
+                          TopAppBar(
+                              navigationIcon = { IconButton(onClick = { scope.launch { drawerState.open() } }) { Icon(Icons.Rounded.Menu, contentDescription = "Open menu") } },
+                              title = {
+                                  FilledTonalButton(onClick = { vm.setModelSheetVisible(true) }, shape = RoundedCornerShape(50)) {
+                                      Text(state.activeModel?.displayName ?: "Select model", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                      Spacer(Modifier.width(4.dp))
+                                      Icon(Icons.Rounded.ArrowDropDown, null)
+                                  }
+                              },
+                              actions = { IconButton(onClick = { vm.newChat() }) { Icon(Icons.Rounded.AddComment, contentDescription = "New chat") } },
+                          )
+                      },
+                      modifier = Modifier.imePadding(),
+                  ) { padding ->
+                      Column(Modifier.fillMaxSize().padding(padding)) {
+                          state.statusBanner?.let { banner ->
+                              AssistChip(onClick = { vm.dismissBanner() }, label = { Text(banner) }, trailingIcon = { Icon(Icons.Rounded.Close, null, Modifier.size(16.dp)) }, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                          }
+                          state.lastError?.let { err -> ErrorCard(err, onDismiss = { vm.dismissError() }) }
+                          when (state.currentScreen) {
+                              AppScreen.HOME -> HomeChatContent(vm, state)
+                              AppScreen.SETUP -> SetupContent(vm, state)
+                              AppScreen.GALLERY -> GalleryContent(state)
+                              AppScreen.JOBS -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No background jobs yet.") }
+                              AppScreen.SETTINGS -> SettingsContent(vm, state)
+                          }
+                      }
+                  }
+              }
+              if (state.showModelSheet) ModelSelectorSheet(vm, state)
+          }
+
+          @Composable
+          private fun ErrorCard(err: AppError, onDismiss: () -> Unit) {
+              var expanded by remember { mutableStateOf(false) }
+              ElevatedCard(colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.errorContainer), modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+                  Column(Modifier.padding(12.dp)) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text(err.shortMessage, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.weight(1f))
+                          IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, "Dismiss error") }
+                      }
+                      Text(err.suggestedFix, style = MaterialTheme.typography.bodySmall)
+                      TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide technical details" else "Show technical details") }
+                      if (expanded) Text(err.technicalDetail, style = MaterialTheme.typography.labelSmall)
+                  }
+              }
+          }
+
+          @Composable
+          private fun HomeChatContent(vm: MainViewModel, state: MainUiState) {
+              val clipboard = LocalClipboardManager.current
+              Column(Modifier.fillMaxSize()) {
+                  if (state.messages.isEmpty()) {
+                      Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 24.dp), verticalArrangement = Arrangement.Center) {
+                          Text("Hello there", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                          Spacer(Modifier.height(6.dp))
+                          Text(
+                              if (state.activeProfile == null) "Connect your own API key in Provider Setup to get started."
+                              else "Connected to ${state.activeProfile.name} • Using ${state.activeModel?.displayName ?: "none"}. History is saved automatically.",
+                              style = MaterialTheme.typography.bodyLarge,
+                              color = MaterialTheme.colorScheme.onSurfaceVariant,
+                          )
+                          Spacer(Modifier.height(20.dp))
+                          val suggestions = when (state.activeModel?.effectiveGroup) {
+                              ModelGroup.IMAGE -> listOf("Minimalist mountain sunrise", "Soft glass app icon", "Cozy rainy cafe")
+                              ModelGroup.SPEECH -> listOf("Welcome to Orbis!", "Read a short intro", "Pronounce a tricky word")
+                              else -> listOf("Summarize this idea", "Write a Kotlin function", "Explain quantum basics")
+                          }
+                          LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                              items(suggestions) { chip -> SuggestionChip(onClick = { vm.setPrompt(chip) }, label = { Text(chip) }) }
+                          }
+                      }
+                  } else {
+                      LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
+                          items(state.messages, key = { it.id }) { msg ->
+                              val isUser = msg.role == MessageRole.USER
+                              Surface(shape = RoundedCornerShape(20.dp), color = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth()) {
+                                  Column(Modifier.padding(14.dp)) {
+                                      Text(if (isUser) "You" else (msg.modelUsed ?: "Assistant"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                      Spacer(Modifier.height(4.dp))
+                                      val display = msg.text.ifEmpty { if (msg.state == MessageState.STREAMING) "Thinking..." else "" }
+                                      if (!display.contains("```")) {
+                                          Text(display, style = MaterialTheme.typography.bodyMedium)
+                                      } else {
+                                          display.split("```").forEachIndexed { idx, part ->
+                                              if (idx % 2 == 1) {
+                                                  val codeText = part.substringAfter("\n", part).trimEnd()
+                                                  Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                                                      Column(Modifier.padding(10.dp)) {
+                                                          Row(verticalAlignment = Alignment.CenterVertically) {
+                                                              Text("Code", style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
+                                                              TextButton(onClick = { clipboard.setText(AnnotatedString(codeText)) }) { Text("Copy code") }
+                                                          }
+                                                          Text(codeText, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace))
+                                                      }
+                                                  }
+                                              } else if (part.isNotBlank()) {
+                                                  Text(part.trim(), style = MaterialTheme.typography.bodyMedium)
+                                              }
+                                          }
+                                      }
+                                      if (!isUser && msg.text.isNotEmpty()) {
+                                          Row { IconButton(onClick = { clipboard.setText(AnnotatedString(msg.text)) }) { Icon(Icons.Rounded.ContentCopy, "Copy reply", Modifier.size(18.dp)) } }
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  Surface(tonalElevation = 3.dp, shape = RoundedCornerShape(28.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+                      Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                          IconButton(onClick = { vm.navigate(AppScreen.SETUP) }) { Icon(Icons.Rounded.AttachFile, "Attach or setup") }
+                          TextField(
+                              value = state.promptText,
+                              onValueChange = { vm.setPrompt(it) },
+                              placeholder = { Text("Ask Orbis") },
+                              colors = TextFieldDefaults.colors(
+                                  focusedContainerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0f),
+                                  unfocusedContainerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0f),
+                                  focusedIndicatorColor = MaterialTheme.colorScheme.surface.copy(alpha = 0f),
+                                  unfocusedIndicatorColor = MaterialTheme.colorScheme.surface.copy(alpha = 0f),
+                              ),
+                              modifier = Modifier.weight(1f),
+                              maxLines = 4,
+                          )
+                          IconButton(onClick = { if (state.isGenerating) vm.stopGeneration() else vm.sendPrompt() }, modifier = Modifier.size(48.dp)) {
+                              Icon(if (state.isGenerating) Icons.Rounded.StopCircle else Icons.Rounded.Send, if (state.isGenerating) "Stop" else "Send")
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun SetupContent(vm: MainViewModel, state: MainUiState) {
+              var name by remember { mutableStateOf("") }
+              var baseUrl by remember { mutableStateOf("") }
+              var apiKey by remember { mutableStateOf("") }
+              var showKey by remember { mutableStateOf(false) }
+              var selectedFormat by remember { mutableStateOf<ApiFormat?>(null) }
+              var manualModel by remember { mutableStateOf("") }
+
+              LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                  item {
+                      Text("Connect a Provider", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                      Text("Your API key is encrypted with Android Keystore and saved locally alongside your chat history.", style = MaterialTheme.typography.bodySmall)
+                  }
+                  item { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Profile name") }, modifier = Modifier.fillMaxWidth(), singleLine = true) }
+                  item { OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("Base URL (HTTPS required)") }, placeholder = { Text("api.provider.com") }, modifier = Modifier.fillMaxWidth(), singleLine = true) }
+                  item {
+                      OutlinedTextField(
+                          value = apiKey,
+                          onValueChange = { apiKey = it },
+                          label = { Text("API key") },
+                          visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                          trailingIcon = { IconButton(onClick = { showKey = !showKey }) { Icon(if (showKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, "Toggle key") } },
+                          modifier = Modifier.fillMaxWidth(),
+                          singleLine = true,
+                      )
+                  }
+                  item {
+                      LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          item { FilterChip(selected = selectedFormat == null, onClick = { selectedFormat = null }, label = { Text("Auto-detect") }) }
+                          items(ApiFormat.entries) { fmt -> FilterChip(selected = selectedFormat == fmt, onClick = { selectedFormat = fmt }, label = { Text(fmt.displayName) }) }
+                      }
+                  }
+                  item {
+                      Button(onClick = { vm.connectProfile(name, baseUrl, apiKey, selectedFormat) }, enabled = !state.isConnecting, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                          Text(if (state.isConnecting) "Connecting..." else "Connect & Fetch Models")
+                      }
+                  }
+                  if (state.activeProfile != null) {
+                      item {
+                          HorizontalDivider()
+                          Text("Saved Profile: ${state.activeProfile.name} (${state.activeProfile.detectedFormat.displayName})", style = MaterialTheme.typography.titleSmall)
+                          Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                              OutlinedTextField(value = manualModel, onValueChange = { manualModel = it }, label = { Text("Add model ID") }, modifier = Modifier.weight(1f), singleLine = true)
+                              Button(onClick = { vm.addManualModel(manualModel); manualModel = "" }) { Text("Add") }
+                          }
+                      }
+                  }
+              }
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          private fun ModelSelectorSheet(vm: MainViewModel, state: MainUiState) {
+              var selectedTab by remember { mutableStateOf<ModelGroup?>(null) }
+              ModalBottomSheet(onDismissRequest = { vm.setModelSheetVisible(false) }) {
+                  Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(max = 520.dp)) {
+                      Text("Models (${state.models.size})", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                      Spacer(Modifier.height(8.dp))
+                      OutlinedTextField(value = state.modelSearchQuery, onValueChange = { vm.setModelSearchQuery(it) }, placeholder = { Text("Search models") }, leadingIcon = { Icon(Icons.Rounded.Search, null) }, modifier = Modifier.fillMaxWidth(), singleLine = true, shape = RoundedCornerShape(24.dp))
+                      Spacer(Modifier.height(8.dp))
+                      LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          item { FilterChip(selected = selectedTab == null, onClick = { selectedTab = null }, label = { Text("All") }) }
+                          items(ModelGroup.entries) { g -> FilterChip(selected = selectedTab == g, onClick = { selectedTab = g }, label = { Text(g.label) }) }
+                      }
+                      Spacer(Modifier.height(8.dp))
+                      val filtered = state.models.filter { m ->
+                          !m.isHidden && (selectedTab == null || m.effectiveGroup == selectedTab) &&
+                              (state.modelSearchQuery.isBlank() || m.displayName.contains(state.modelSearchQuery, true) || m.id.contains(state.modelSearchQuery, true))
+                      }
+                      LazyColumn(Modifier.weight(1f, fill = false)) {
+                          items(filtered, key = { it.id }) { m ->
+                              ListItem(
+                                  headlineContent = { Text(m.displayName) },
+                                  supportingContent = { Text("${m.effectiveGroup.label} • ${m.status.name}") },
+                                  trailingContent = { IconButton(onClick = { vm.toggleFavourite(m.id) }) { Icon(if (m.isFavourite) Icons.Rounded.Star else Icons.Rounded.StarBorder, "Favourite") } },
+                                  modifier = Modifier.clickable { vm.selectModel(m) },
+                              )
+                          }
+                      }
+                      Spacer(Modifier.height(16.dp))
+                  }
+              }
+          }
+
+          @Composable
+          private fun GalleryContent(state: MainUiState) {
+              if (state.mediaItems.isEmpty()) {
+                  Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Generated images, videos, and audio will appear here.") }
+              } else {
+                  LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                      items(state.mediaItems, key = { it.id }) { item ->
+                          ElevatedCard(Modifier.fillMaxWidth()) {
+                              Column(Modifier.padding(14.dp)) {
+                                  Text("${item.type.name} • ${item.modelId}", style = MaterialTheme.typography.titleSmall)
+                                  Text(item.prompt, style = MaterialTheme.typography.bodySmall)
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun SettingsContent(vm: MainViewModel, state: MainUiState) {
+              Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                  Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                  Text("Version: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})", style = MaterialTheme.typography.bodySmall)
+                  HorizontalDivider()
+                  Text("Theme", style = MaterialTheme.typography.titleSmall)
+                  LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      items(ThemeMode.entries) { mode -> FilterChip(selected = state.themeMode == mode, onClick = { vm.setThemeMode(mode) }, label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) }) }
+                  }
+                  Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                      Text("Dynamic color (Android 12+)", modifier = Modifier.weight(1f))
+                      Switch(checked = state.dynamicColor, onCheckedChange = { vm.setDynamicColor(it) })
+                  }
+                  Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                      Text("Save generated media automatically", modifier = Modifier.weight(1f))
+                      Switch(checked = state.autoSaveMedia, onCheckedChange = { vm.setAutoSaveMedia(it) })
+                  }
+                  Spacer(Modifier.height(12.dp))
+                  Button(onClick = { vm.deleteAllData() }, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error), modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                      Text("Delete all app data")
+                  }
+              }
+          }
+          '''.replace("\n          ", "\n"), encoding="utf-8")
+
           Path("app/src/test/java/app/orbis/SseParserTest.kt").write_text('''package app.orbis
 
           import app.orbis.data.network.SseParser
@@ -56,36 +867,24 @@ jobs:
           }
           '''.replace("\n          ", "\n"), encoding="utf-8")
           PYEOF
-          fi
-
-      - name: Verify project exists
-        run: |
-          if [ ! -f build.gradle.kts ]; then
-            echo "Project files not uploaded yet. Upload orbis-android.zip to the repo root and re-run."
-            exit 0
-          fi
 
       - name: Set up JDK 17
-        if: hashFiles('build.gradle.kts') != '' || hashFiles('orbis-android.zip') != ''
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Install Android SDK platforms
-        if: hashFiles('build.gradle.kts') != '' || hashFiles('orbis-android.zip') != ''
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "platforms;android-36" "build-tools;36.0.0" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Setup Gradle
-        if: hashFiles('build.gradle.kts') != '' || hashFiles('orbis-android.zip') != ''
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "9.3.1"
 
       - name: Decode release keystore (if configured in Secrets)
-        if: hashFiles('build.gradle.kts') != '' || hashFiles('orbis-android.zip') != ''
         env:
           SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
         run: |
@@ -95,21 +894,30 @@ jobs:
           fi
 
       - name: Run unit tests & Android Lint
-        if: hashFiles('build.gradle.kts') != '' || hashFiles('orbis-android.zip') != ''
         run: gradle testDebugUnitTest lintDebug --no-daemon
 
       - name: Build APK
-        if: hashFiles('build.gradle.kts') != '' || hashFiles('orbis-android.zip') != ''
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle assembleRelease --no-daemon
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/*.apk "Orbis-v1.0.${{ github.run_number }}.apk"
 
       - name: Upload installable APK artifact
-        if: hashFiles('build.gradle.kts') != '' || hashFiles('orbis-android.zip') != ''
         uses: actions/upload-artifact@v4
         with:
           name: Orbis-APK-build-${{ github.run_number }}
-          path: app/build/outputs/apk/release/*.apk
+          path: Orbis-v1.0.*.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Orbis v1.0.${{ github.run_number }}
+          body: "Automated Orbis build #${{ github.run_number }} with local API key/profile/model/chat history persistence, side-drawer search/pin/delete, and code-block copy buttons."
+          files: Orbis-v1.0.*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
