@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<incidents format="6" by="lint 9.1.0" type="partial_results">
+    <map id="UnsafeIntentLaunch">
+            <map id="unprotected">
+                <entry
+                    name="app.orbis.MainActivity"
+                    boolean="true"/>
+            </map>
+    </map>
+    <map id="UnusedResources">
+        <location id="R.drawable.orbis_logo"
+            file="${:app*debug*MAIN*sourceProvider*0*resDir*0}/drawable/orbis_logo.png"/>
+        <entry
+            name="model"
+            string="drawable[orbis_logo(D)],mipmap[ic_launcher(U),ic_launcher_round(U)],string[app_name(U)],style[Theme_Orbis(U)],xml[data_extraction_rules(U),backup_rules(U),file_paths(U)];;;;"/>
+    </map>
+
+</incidents>

@@ -1,0 +1,58 @@
+[
+    {
+        "merged": "app.orbis.app-release-64:/mipmap-xhdpi_ic_launcher.png.flat",
+        "source": "app.orbis.app-main-65:/mipmap-xhdpi/ic_launcher.png"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/mipmap-hdpi_ic_launcher_round.png.flat",
+        "source": "app.orbis.app-main-65:/mipmap-hdpi/ic_launcher_round.png"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/mipmap-xxxhdpi_ic_launcher_round.png.flat",
+        "source": "app.orbis.app-main-65:/mipmap-xxxhdpi/ic_launcher_round.png"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/mipmap-xxhdpi_ic_launcher.png.flat",
+        "source": "app.orbis.app-main-65:/mipmap-xxhdpi/ic_launcher.png"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/drawable_orbis_logo.png.flat",
+        "source": "app.orbis.app-main-65:/drawable/orbis_logo.png"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/xml_backup_rules.xml.flat",
+        "source": "app.orbis.app-main-65:/xml/backup_rules.xml"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/mipmap-xhdpi_ic_launcher_round.png.flat",
+        "source": "app.orbis.app-main-65:/mipmap-xhdpi/ic_launcher_round.png"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/mipmap-hdpi_ic_launcher.png.flat",
+        "source": "app.orbis.app-main-65:/mipmap-hdpi/ic_launcher.png"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/mipmap-mdpi_ic_launcher.png.flat",
+        "source": "app.orbis.app-main-65:/mipmap-mdpi/ic_launcher.png"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/mipmap-mdpi_ic_launcher_round.png.flat",
+        "source": "app.orbis.app-main-65:/mipmap-mdpi/ic_launcher_round.png"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/xml_file_paths.xml.flat",
+        "source": "app.orbis.app-main-65:/xml/file_paths.xml"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/xml_data_extraction_rules.xml.flat",
+        "source": "app.orbis.app-main-65:/xml/data_extraction_rules.xml"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/mipmap-xxhdpi_ic_launcher_round.png.flat",
+        "source": "app.orbis.app-main-65:/mipmap-xxhdpi/ic_launcher_round.png"
+    },
+    {
+        "merged": "app.orbis.app-release-64:/mipmap-xxxhdpi_ic_launcher.png.flat",
+        "source": "app.orbis.app-main-65:/mipmap-xxxhdpi/ic_launcher.png"
+    }
+]

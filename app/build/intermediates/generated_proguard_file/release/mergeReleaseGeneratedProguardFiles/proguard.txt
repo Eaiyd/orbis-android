@@ -1,0 +1,2 @@
+-keep,allowobfuscation,allowshrinking class app.orbis.ui.MainViewModel
+-keep,allowobfuscation,allowshrinking class app.orbis.ui.MainViewModel
