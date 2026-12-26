@@ -38,13 +38,13 @@ jobs:
         if: hashFiles('build.gradle.kts') != '' || hashFiles('orbis-android.zip') != ''
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "platforms;android-36" "build-tools;36.0.0" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Setup Gradle
         if: hashFiles('build.gradle.kts') != '' || hashFiles('orbis-android.zip') != ''
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "9.0.0"
+          gradle-version: "9.3.1"
 
       - name: Decode release keystore (if configured in Secrets)
         if: hashFiles('build.gradle.kts') != '' || hashFiles('orbis-android.zip') != ''
