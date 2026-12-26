@@ -18,6 +18,7 @@ jobs:
             unzip -o orbis-android.zip
             cp -a orbis-android/. .
             rm -rf orbis-android
+          echo "android.disallowKotlinSourceSets=false" >> gradle.properties
           fi
 
       - name: Verify project exists
