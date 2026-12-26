@@ -15,128 +15,55 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unpack and apply Orbis v3 updates
+      - name: Unpack remaining files and apply Orbis v3 patches
         run: |
-          if [ -f orbis-android.zip ] && [ ! -d app/src ]; then
-            unzip -o orbis-android.zip
-            cp -a orbis-android/. .
-            rm -rf orbis-android
+          if [ -f orbis-android.zip ]; then
+            unzip -o orbis-android.zip -d _tmp_orbis
+            cp -rn _tmp_orbis/orbis-android/. .
+            rm -rf _tmp_orbis
           fi
           python3 - << 'PYEOF'
-          import pathlib
-          r = pathlib.Path(".")
-          gp = r / "gradle.properties"
+          from pathlib import Path
+
+          def fix(p, old, new):
+              f = Path(p)
+              s = f.read_text(encoding="utf-8")
+              if old in s:
+                  f.write_text(s.replace(old, new), encoding="utf-8")
+
+          gp = Path("gradle.properties")
           if gp.exists():
               t = gp.read_text("utf-8")
               if "android.disallowKotlinSourceSets=false" not in t:
                   gp.write_text(t.rstrip() + "\nandroid.disallowKotlinSourceSets=false\n", "utf-8")
-          fp = r / "app/src/main/res/xml/file_paths.xml"
-          fp.parent.mkdir(parents=True, exist_ok=True)
-          fp.write_text('<?xml version="1.0" encoding="utf-8"?>\n<paths>\n    <cache-path name="updates" path="updates/" />\n    <files-path name="media_cache" path="media_cache/" />\n</paths>\n', "utf-8")
-          mf = r / "app/src/main/AndroidManifest.xml"
+
+          fix("app/src/main/java/app/orbis/data/adapter/FormatDetector.kt",
+              'IllegalStateException("Could not detect API format.\n" + errors.joinToString("\n"))',
+              'IllegalStateException("Could not detect API format.\\n" + errors.joinToString("\\n"))')
+          fix("app/src/main/java/app/orbis/data/network/NetworkSupport.kt",
+              'Regex("Bearer\\s+[A-Za-z0-9\\-_.]+")',
+              'Regex("""Bearer\\s+[A-Za-z0-9\\-_.]+""")')
+          fix("app/src/main/java/app/orbis/data/network/SseParser.kt",
+              'buffer.append("\n")',
+              "buffer.append('\\n')")
+          Path("app/src/test/java/app/orbis/SseParserTest.kt").write_text(
+              'package app.orbis\n\nimport app.orbis.data.network.SseParser\nimport org.junit.Assert.assertEquals\nimport org.junit.Test\nimport java.io.StringReader\n\nclass SseParserTest {\n    @Test\n    fun parsesEventsAndIgnoresComments() {\n        val raw = ": keep-alive\\n\\ndata: {\\"a\\":1}\\n\\ndata: [DONE]\\n\\n"\n        val out = mutableListOf<String>()\n        SseParser.readEvents(StringReader(raw).buffered()) { out.add(it) }\n        assertEquals(listOf("{\\"a\\":1}", "[DONE]"), out)\n    }\n}\n',
+              encoding="utf-8"
+          )
+
+          mf = Path("app/src/main/AndroidManifest.xml")
           mt = mf.read_text("utf-8")
           if "REQUEST_INSTALL_PACKAGES" not in mt:
-              mt = mt.replace('<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />', '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />', 1)
+              mt = mt.replace(
+                  '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+                  '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
+                  1
+              )
           if "androidx.core.content.FileProvider" not in mt:
               prov = '        <provider\n            android:name="androidx.core.content.FileProvider"\n            android:authorities="${applicationId}.fileprovider"\n            android:exported="false"\n            android:grantUriPermissions="true">\n            <meta-data\n                android:name="android.support.FILE_PROVIDER_PATHS"\n                android:resource="@xml/file_paths" />\n        </provider>\n\n        <provider\n            android:name="androidx.startup.InitializationProvider"'
               mt = mt.replace('        <provider\n            android:name="androidx.startup.InitializationProvider"', prov, 1)
           mf.write_text(mt, "utf-8")
-          uc = r / "app/src/main/java/app/orbis/data/update/UpdateChecker.kt"
-          ut = uc.read_text("utf-8")
-          if "downloadApk" not in ut:
-              ut = ut.replace("package app.orbis.data.update\n", "package app.orbis.data.update\n\nimport android.content.Context\nimport android.content.Intent\nimport androidx.core.content.FileProvider\nimport dagger.hilt.android.qualifiers.ApplicationContext\nimport java.io.File", 1)
-              ut = ut.replace("class UpdateChecker @Inject constructor(\n", "class UpdateChecker @Inject constructor(\n    @ApplicationContext private val context: Context,\n", 1)
-              ut = ut.replace("?: pageUrl", "?: return@use null", 1)
-              extra = """
-              suspend fun downloadApk(url: String, onProgress: (Float) -> Unit): Result<File> = withContext(Dispatchers.IO) {
-                  runCatching {
-                      val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-                      val apk = File(dir, "orbis-update.apk")
-                      val mc = OkHttpClient.Builder().followRedirects(true).followSslRedirects(true).build()
-                      mc.newCall(Request.Builder().url(url).get().build()).execute().use { res ->
-                          if (!res.isSuccessful) error("Download failed (HTTP ${res.code})")
-                          val body = res.body
-                          val total = body.contentLength()
-                          var readTotal = 0L
-                          val buf = ByteArray(16 * 1024)
-                          body.byteStream().use { inp ->
-                              apk.outputStream().use { out ->
-                                  while (true) {
-                                      val n = inp.read(buf)
-                                      if (n == -1) break
-                                      out.write(buf, 0, n)
-                                      readTotal += n
-                                      if (total > 0L) onProgress(readTotal.toFloat() / total.toFloat())
-                                  }
-                              }
-                          }
-                      }
-                      apk
-                  }
-              }
-
-              fun launchInstaller(apkFile: File): Result<Unit> = runCatching {
-                  val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
-                  val intent = Intent(Intent.ACTION_VIEW).apply {
-                      setDataAndType(uri, "application/vnd.android.package-archive")
-                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                  }
-                  context.startActivity(intent)
-              }
-
-              fun clearUpdateCache() {
-                  File(context.cacheDir, "updates").deleteRecursively()
-              }
-          }
-          """
-              idx = ut.rfind("}")
-              ut = ut[:idx] + extra
-              uc.write_text(ut, "utf-8")
-          vmf = r / "app/src/main/java/app/orbis/ui/MainViewModel.kt"
-          vt = vmf.read_text("utf-8")
-          if "isDownloadingUpdate" not in vt:
-              vt = vt.replace("    val isCheckingUpdate: Boolean = false,\n", "    val isCheckingUpdate: Boolean = false,\n    val isDownloadingUpdate: Boolean = false,\n    val updateProgress: Float = 0f,\n", 1)
-          vt = vt.replace('ModelGroup.OTHER -> _uiState.update { it.copy(statusBanner = "This model is grouped as Other and cannot be used directly yet.") }', 'ModelGroup.OTHER -> sendTextMessage(profile, model, apiKey, prompt)')
-          vt = vt.replace('m.copy(state = MessageState.ERROR, error = event.error)', 'm.copy(text = m.text.ifEmpty { event.error.shortMessage }, state = MessageState.ERROR, error = event.error)')
-          if "fun downloadAndInstallUpdate()" not in vt:
-              vadd = """    fun downloadAndInstallUpdate() {
-                  val upd = _uiState.value.availableUpdate ?: return
-                  if (_uiState.value.isDownloadingUpdate) return
-                  _uiState.update { it.copy(isDownloadingUpdate = true, updateProgress = 0f, lastError = null) }
-                  viewModelScope.launch {
-                      updateChecker.downloadApk(upd.downloadUrl) { progress ->
-                          _uiState.update { it.copy(updateProgress = progress) }
-                      }.onSuccess { file ->
-                          _uiState.update { it.copy(isDownloadingUpdate = false, updateProgress = 1f, statusBanner = "Update downloaded. Launching installer...") }
-                          updateChecker.launchInstaller(file).onFailure { err ->
-                              _uiState.update { it.copy(lastError = AppError("Could not launch installer.", "Allow 'Install unknown apps' for Orbis when prompted.", err.message ?: "")) }
-                          }
-                      }.onFailure { err ->
-                          _uiState.update { it.copy(isDownloadingUpdate = false, lastError = AppError("Update download failed.", "Check your connection and try again.", err.message ?: "")) }
-                      }
-                  }
-              }
-
-              fun clearCacheOnly() {
-                  updateChecker.clearUpdateCache()
-                  mediaExporter.clearPrivateCache()
-                  _uiState.update { it.copy(statusBanner = "Cache cleared. Your API key, models, and chat history are kept safe.") }
-              }
-
-              fun deleteAllData() {"""
-              vt = vt.replace("    fun deleteAllData() {", vadd, 1)
-          vmf.write_text(vt, "utf-8")
-          rsf = r / "app/src/main/java/app/orbis/ui/OrbisRootScreen.kt"
-          rt = rsf.read_text("utf-8")
-          rt = rt.replace('Button(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl))) }) { Text("Update") }', 'Button(onClick = { vm.downloadAndInstallUpdate() }, enabled = !state.isDownloadingUpdate) { Text(if (state.isDownloadingUpdate) "${(state.updateProgress * 100).toInt()}%" else "Update") }')
-          rt = rt.replace('!m.isHidden && (selectedTab == null || m.effectiveGroup == selectedTab) &&', '!m.isHidden && m.status != ModelStatus.FAILED && (selectedTab == null || m.effectiveGroup == selectedTab) &&')
-          rt = rt.replace('OutlinedButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl))) }, modifier = Modifier.fillMaxWidth()) {\n                Text("Download ${upd.latestVersionName} APK")\n            }', 'Button(onClick = { vm.downloadAndInstallUpdate() }, enabled = !state.isDownloadingUpdate, modifier = Modifier.fillMaxWidth().height(48.dp)) {\n                Text(if (state.isDownloadingUpdate) "Downloading ${upd.latestVersionName}... ${(state.updateProgress * 100).toInt()}%" else "Download & Install ${upd.latestVersionName}")\n            }\n            if (state.isDownloadingUpdate) { LinearProgressIndicator(progress = { state.updateProgress }, modifier = Modifier.fillMaxWidth()) }')
-          if "Clear cache (keeps keys & chats)" not in rt:
-              rt = rt.replace('        Button(onClick = { vm.deleteAllData() },', '        OutlinedButton(onClick = { vm.clearCacheOnly() }, modifier = Modifier.fillMaxWidth().height(48.dp)) { Text("Clear cache (keeps keys & chats)") }\n        Button(onClick = { vm.deleteAllData() },', 1)
-          rt = rt.replace('part.substringAfter("\\n", "")', "part.substringAfter('\\n', part)")
-          rsf.write_text(rt, "utf-8")
-          print("Orbis v3 patch done")
+          print("Base unpack and manifest patch complete")
           PYEOF
 
       - name: Set up JDK 17
